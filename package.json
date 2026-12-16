@@ -1,0 +1,23 @@
+{
+    "name": "sort-a-million",
+    "description": "强迫症分拣局 Sort a Million：把一仓库的乱七八糟分拣到一件不剩（Phaser 4 + Vite + TypeScript）",
+    "version": "0.1.0",
+    "private": true,
+    "type": "module",
+    "license": "MIT",
+    "scripts": {
+        "dev": "vite --config vite/config.dev.mjs",
+        "build": "vite build --config vite/config.prod.mjs",
+        "preview": "vite preview --config vite/config.prod.mjs",
+        "typecheck": "tsc --noEmit",
+        "sim": "node scripts/sim.ts"
+    },
+    "devDependencies": {
+        "terser": "^5.39.0",
+        "typescript": "~5.8.3",
+        "vite": "^6.3.1"
+    },
+    "dependencies": {
+        "phaser": "^4.3.0"
+    }
+}

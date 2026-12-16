@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>强迫症分拣局 · Sort a Million</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2333363e'/%3E%3Crect x='6' y='7' width='8' height='8' rx='2' fill='%23e8483b'/%3E%3Ccircle cx='22' cy='11' r='4.5' fill='%232f7de1'/%3E%3Cpath d='M10 18l5 8H5z' fill='%23f5c518'/%3E%3Crect x='18' y='19' width='8' height='8' rx='2' fill='%23ffd23f'/%3E%3C/svg%3E" />
+</head>
+<body>
+    <div id="app">
+        <header id="top">
+            <div class="brand">强迫症分拣局<small>Sort a Million</small></div>
+            <div class="backlog">
+                <div class="label">仓库积压</div>
+                <div id="remain" class="big">1,000,000 件</div>
+                <div class="bar"><i id="prog"></i></div>
+            </div>
+            <div class="money">
+                <div id="money" class="big">$0</div>
+                <div id="rate">+$0/秒</div>
+            </div>
+        </header>
+        <main>
+            <div id="stage"></div>
+            <aside id="side">
+                <button id="storm" disabled>
+                    <span class="fill"></span>
+                    <span class="txt"><b>整理风暴</b><small id="stormInfo">亲手分拣充能</small></span>
+                </button>
+                <div id="shop"></div>
+                <footer>
+                    <button id="mute">声音：开</button>
+                    <button id="reset">重新开始</button>
+                    <span id="clock">0:00</span>
+                </footer>
+            </aside>
+        </main>
+    </div>
+
+    <div id="win" hidden>
+        <div class="panel">
+            <h2>仓库清空！</h2>
+            <p>1,000,000 件，一件不剩。</p>
+            <dl>
+                <div><dt>用时</dt><dd id="winTime"></dd></div>
+                <div><dt>分拣物件</dt><dd id="winItems"></dd></div>
+                <div><dt>最高连击</dt><dd id="winCombo"></dd></div>
+                <div><dt>整理风暴</dt><dd id="winStorms"></dd></div>
+            </dl>
+            <button id="again">再来一局</button>
+        </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+</body>
+</html>
