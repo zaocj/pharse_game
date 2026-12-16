@@ -77,7 +77,9 @@ export function newState(): GameState {
 // ---------- 由等级推导出的全部参数 ----------
 
 const PACK_TABLE = [1,  2,  3,  4,  6,  8,  11,  15,  20,  25,  30];
-const GRAB_TABLE = [0, 36, 52, 68, 84, 100];
+const GRAB_TABLE = [26, 44, 62, 82, 104, 130];
+/** 前几次风暴阈值循序渐进，让玩家开局 20 秒内就能爽一次 */
+const STORM_RAMP = [30, 75, 150];
 
 export interface Stats {
     colors: number;
@@ -105,7 +107,7 @@ export function getStats(lv: Levels): Stats {
         packSize: PACK_TABLE[lv.pack],
         grabRadius: GRAB_TABLE[lv.grab],
         magnets: lv.magnet,
-        magnetCycle: 3.0 * Math.pow(0.88, lv.mspeed),
+        magnetCycle: 2.2 * Math.pow(0.88, lv.mspeed),
         magnetCap: 1 + lv.mcap,
         blowerOn: lv.blower > 0,
         blowerInterval: 10 * Math.pow(0.85, Math.max(0, lv.blower - 1)),
@@ -154,23 +156,20 @@ export const UPGRADES: Record<UpgradeId, UpgradeDef> = {
     },
     grab: {
         id: 'grab',
-        name: '大手一抓',
+        name: '磁力刷头',
         max: 5,
         baseCost: 25,
         growth: 4.5,
         visible: () => true,
-        effect: (lv) =>
-            lv.grab === 0
-                ? '拖一个 → 顺手抓起附近同色的'
-                : arrow(lv, 'grab', 5, (s) => `抓取半径 ${s.grabRadius}`),
+        effect: (lv) => arrow(lv, 'grab', 5, (s) => `划扫半径 ${s.grabRadius}`),
     },
     magnet: {
         id: 'magnet',
         name: '磁力吸盘',
         max: 10,
-        baseCost: 40,
+        baseCost: 25,
         growth: 2.8,
-        visible: (s) => s.earned >= 15,
+        visible: (s) => s.earned >= 10,
         effect: (lv) => arrow(lv, 'magnet', 10, (s) => `${s.magnets} 台`),
     },
     pack: {
@@ -280,8 +279,16 @@ export function settleItem(
     s.earned += gain;
     s.sortedUnits += units;
     s.sortedItems += 1;
-    if (source !== 'storm') s.stormCharge = Math.min(st.stormCost, s.stormCharge + stormChargeOf(source));
+    if (source !== 'storm') s.stormCharge = Math.min(currentStormCost(s, st), s.stormCharge + stormChargeOf(source));
     return gain;
+}
+
+/** 当前这一次风暴所需的充能值（前 3 次递增：30 → 75 → 150 → 标准上限） */
+export function currentStormCost(s: GameState, st: Stats = getStats(s.levels)): number {
+    if (s.stormsUsed < STORM_RAMP.length) {
+        return Math.min(st.stormCost, STORM_RAMP[s.stormsUsed]);
+    }
+    return st.stormCost;
 }
 
 /** 风暴主要靠亲手分拣充能：手动 +1，机器 +0.05 */

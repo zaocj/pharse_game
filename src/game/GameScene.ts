@@ -1,7 +1,17 @@
-// 主场景：料堆、拖拽分拣、分拣箱、磁力吸盘、鼓风机、整理风暴。
+// 主场景：料堆、按住划扫自动分拣、透明网格托盘、磁力吸盘、鼓风机、整理风暴。
 // 数值全部来自 session.stats（由 core/economy.ts 推导），这里只管表现和交互。
 import Phaser from 'phaser';
-import { COLORS, COMBO_WINDOW, GOLD_CHANCE, TOTAL_UNITS, comboMult, fmt, settleItem, type SortSource } from '../core/economy.ts';
+import {
+    COLORS,
+    COMBO_WINDOW,
+    GOLD_CHANCE,
+    TOTAL_UNITS,
+    comboMult,
+    currentStormCost,
+    fmt,
+    settleItem,
+    type SortSource,
+} from '../core/economy.ts';
 import { session } from '../session.ts';
 import { sfx, unlockAudio } from './sfx.ts';
 import { SHAPES, makeTextures } from './textures.ts';
@@ -9,16 +19,15 @@ import { SHAPES, makeTextures } from './textures.ts';
 export const W = 960;
 export const H = 680;
 /** 料堆区域（和 scripts/sim.ts 的 PILE_AREA 一致） */
-export const PILE = { x: 60, y: 70, w: 840, h: 360 };
-const RAIL_Y = 462;
-const BIN_TOP = 492;
-const BIN_H = 172;
+export const PILE = { x: 60, y: 66, w: 840, h: 356 };
+const RAIL_Y = 446;
+const BIN_TOP = 472;
+const BIN_H = 194;
 const BIN_MARGIN = 36;
 const BIN_GAP = 14;
-const BIN_FILL = 40; // 装满多少个打一箱
 const FONT = '-apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif';
 
-type ItemState = 'falling' | 'pile' | 'held' | 'reserved' | 'flying';
+type ItemState = 'falling' | 'pile' | 'reserved' | 'flying';
 
 interface Item {
     img: Phaser.GameObjects.Image;
@@ -26,19 +35,35 @@ interface Item {
     gold: boolean;
     units: number;
     state: ItemState;
-    ox: number; // 被拿起前的位置
-    oy: number;
-    dx: number; // 拖拽时相对指针的偏移
+    dx: number; // 吸盘搬运时的偏移
     dy: number;
+}
+
+interface Tray {
+    container: Phaser.GameObjects.Container;
+    reserved: number;
+    landed: number;
+    cap: number;
+    sealing: boolean;
 }
 
 interface Bin {
     color: number;
     x: number;
     w: number;
+    cols: number;
+    rows: number;
+    cell: number;
+    gap: number;
+    trayX: number;
+    trayY: number;
+    trayW: number;
+    trayH: number;
     g: Phaser.GameObjects.Graphics;
     label: Phaser.GameObjects.Text;
     count: Phaser.GameObjects.Text;
+    tray: Tray;
+    exitingTrays: number;
     dirty: boolean;
 }
 
@@ -48,6 +73,12 @@ interface Magnet {
     load: Item[];
 }
 
+interface TrailPt {
+    x: number;
+    y: number;
+    life: number;
+}
+
 const rand = (a: number, b: number) => a + Math.random() * (b - a);
 
 export class GameScene extends Phaser.Scene {
@@ -55,15 +86,15 @@ export class GameScene extends Phaser.Scene {
     private unitsInPlay = 0;
     private spawnAcc = 0;
     private bins: Bin[] = [];
-    private binFill: number[] = [];
     private binSorted: number[] = [];
     private binPending: number[] = [];
     private popTimer = 0;
     private magnets: Magnet[] = [];
-    private held: Item[] = [];
-    private holdColor = 0;
-    private holdRing!: Phaser.GameObjects.Graphics;
-    private hoverG!: Phaser.GameObjects.Graphics;
+    private swiping = false;
+    private swipeTrail: TrailPt[] = [];
+    private lastSwipeSfx = 0;
+    private lastComboPop = 0;
+    private brushG!: Phaser.GameObjects.Graphics;
     private combo = 0;
     private lastHand = -99;
     private blowerT = 0;
@@ -82,11 +113,14 @@ export class GameScene extends Phaser.Scene {
         this.spawnAcc = 0;
         this.bins = [];
         this.magnets = [];
-        this.held = [];
+        this.swiping = false;
+        this.swipeTrail = [];
+        this.lastSwipeSfx = 0;
+        this.lastComboPop = 0;
         this.combo = 0;
+        this.lastHand = -99;
         this.blowerT = 0;
         this.finishing = false;
-        this.binFill = COLORS.map(() => 0);
         this.binSorted = COLORS.map(() => 0);
         this.binPending = COLORS.map(() => 0);
 
@@ -97,19 +131,18 @@ export class GameScene extends Phaser.Scene {
         this.fan = this.add.image(PILE.x - 6, PILE.y + 6, 'fan').setDepth(40).setScale(0.8);
         this.fan.setVisible(session.stats.blowerOn);
 
-        this.hoverG = this.add.graphics().setDepth(45);
-        this.holdRing = this.add.graphics().setDepth(55);
+        this.brushG = this.add.graphics().setDepth(58);
         this.syncMagnets();
 
-        if (session.state.sortedItems < 3) {
+        if (session.state.sortedItems < 5) {
             this.hint = this.add
-                .text(W / 2, PILE.y + PILE.h / 2, '把物件拖进下面同色的箱子', {
+                .text(W / 2, PILE.y + PILE.h / 2, '按住鼠标滑过物件，自动归类进托盘', {
                     fontFamily: FONT,
-                    fontSize: '26px',
+                    fontSize: '24px',
                     fontStyle: 'bold',
                     color: '#33363e',
                     backgroundColor: '#ffd23f',
-                    padding: { x: 16, y: 10 },
+                    padding: { x: 18, y: 10 },
                 })
                 .setOrigin(0.5)
                 .setDepth(70);
@@ -118,7 +151,7 @@ export class GameScene extends Phaser.Scene {
 
         // 开局先倒一小堆，别让人对着空地发呆
         if (!session.state.finished) {
-            const first = Math.min(24, session.stats.pileCap);
+            const first = Math.min(30, session.stats.pileCap);
             for (let i = 0; i < first; i++) this.spawnItem(true);
         }
 
@@ -160,9 +193,9 @@ export class GameScene extends Phaser.Scene {
 
         // 卸货传送带
         g.fillStyle(0x33363e, 1);
-        g.fillRect(PILE.x, 0, PILE.w, 24);
+        g.fillRect(PILE.x, 0, PILE.w, 22);
         g.fillStyle(0x45484f, 1);
-        for (let x = PILE.x + 10; x < PILE.x + PILE.w; x += 28) g.fillRect(x, 6, 14, 12);
+        for (let x = PILE.x + 10; x < PILE.x + PILE.w; x += 28) g.fillRect(x, 5, 14, 12);
 
         // 料堆区：浅色底 + 四角警示角标
         g.fillStyle(0xf3f1ec, 1);
@@ -189,7 +222,7 @@ export class GameScene extends Phaser.Scene {
         g.lineBetween(BIN_MARGIN, RAIL_Y, W - BIN_MARGIN, RAIL_Y);
 
         this.add
-            .text(PILE.x + PILE.w - 40, PILE.y + PILE.h + 14, '卸货区', { fontFamily: FONT, fontSize: '13px', color: '#9a958a' })
+            .text(PILE.x + PILE.w - 40, PILE.y + PILE.h + 12, '卸货区', { fontFamily: FONT, fontSize: '13px', color: '#9a958a' })
             .setOrigin(1, 0)
             .setDepth(1);
     }
@@ -199,57 +232,198 @@ export class GameScene extends Phaser.Scene {
             b.g.destroy();
             b.label.destroy();
             b.count.destroy();
+            if (b.tray.container.scene) b.tray.container.destroy();
         }
         this.bins = [];
         const n = session.stats.colors;
         const w = (W - BIN_MARGIN * 2 - BIN_GAP * (n - 1)) / n;
+
+        // 按箱子数量自动确定网格托盘规格：保证每个格子方正、严丝合缝
+        const rows = 4;
+        const cols = n <= 3 ? 6 : n === 4 ? 5 : 4;
+        const gap = n >= 6 ? 3 : 4;
+        const bayH = 138;
+        const bayW = w - 20;
+        const cell = Math.min(Math.floor((bayW - gap * (cols - 1)) / cols), Math.floor((bayH - gap * (rows - 1)) / rows), 30);
+        const trayW = cols * cell + (cols - 1) * gap;
+        const trayH = rows * cell + (rows - 1) * gap;
+
         for (let i = 0; i < n; i++) {
             const x = BIN_MARGIN + i * (w + BIN_GAP);
+            const trayX = x + (w - trayW) / 2;
+            const trayY = BIN_TOP + 10 + (bayH - trayH) / 2;
             const g = this.add.graphics().setDepth(20);
             const label = this.add
-                .text(x + w / 2, BIN_TOP + BIN_H - 23, COLORS[i].name, {
+                .text(x + 12, BIN_TOP + BIN_H - 20, COLORS[i].name, {
                     fontFamily: FONT,
-                    fontSize: n > 4 ? '16px' : '19px',
+                    fontSize: n > 4 ? '14px' : '16px',
                     fontStyle: 'bold',
                     color: '#ffffff',
                 })
-                .setOrigin(0.5)
-                .setDepth(21);
-            const count = this.add
-                .text(x + w / 2, BIN_TOP + 82, '', { fontFamily: FONT, fontSize: '15px', color: '#e7e8ec' })
-                .setOrigin(0.5)
+                .setOrigin(0, 0.5)
                 .setDepth(22);
-            this.bins.push({ color: i, x, w, g, label, count, dirty: true });
+            const count = this.add
+                .text(x + w - 12, BIN_TOP + BIN_H - 20, '', {
+                    fontFamily: FONT,
+                    fontSize: n > 4 ? '12px' : '13px',
+                    fontStyle: 'bold',
+                    color: 'rgba(255,255,255,0.9)',
+                })
+                .setOrigin(1, 0.5)
+                .setDepth(22);
+
+            const bin: Bin = {
+                color: i,
+                x,
+                w,
+                cols,
+                rows,
+                cell,
+                gap,
+                trayX,
+                trayY,
+                trayW,
+                trayH,
+                g,
+                label,
+                count,
+                tray: null as unknown as Tray,
+                exitingTrays: 0,
+                dirty: true,
+            };
+            bin.tray = this.createTray(bin, false);
+            this.bins.push(bin);
         }
+    }
+
+    private createTray(b: Bin, slideIn: boolean): Tray {
+        const container = this.add.container(b.trayX, b.trayY).setDepth(24);
+        const g = this.add.graphics();
+        const hex = COLORS[b.color].hex;
+
+        // 透明收纳托盘底板 + 清晰卡槽网格
+        g.fillStyle(0xffffff, 0.05);
+        g.fillRoundedRect(-5, -5, b.trayW + 10, b.trayH + 10, 8);
+        g.lineStyle(1.5, hex, 0.45);
+        g.strokeRoundedRect(-5, -5, b.trayW + 10, b.trayH + 10, 8);
+
+        for (let r = 0; r < b.rows; r++) {
+            for (let c = 0; c < b.cols; c++) {
+                const sx = c * (b.cell + b.gap);
+                const sy = r * (b.cell + b.gap);
+                g.fillStyle(0x14161a, 0.65);
+                g.fillRoundedRect(sx, sy, b.cell, b.cell, 5);
+                g.lineStyle(1, hex, 0.22);
+                g.strokeRoundedRect(sx, sy, b.cell, b.cell, 5);
+            }
+        }
+        container.add(g);
+
+        if (slideIn) {
+            container.y = b.trayY + 18;
+            container.alpha = 0;
+            this.tweens.add({
+                targets: container,
+                y: b.trayY,
+                alpha: 1,
+                duration: 220,
+                ease: 'Back.easeOut',
+            });
+        }
+
+        return {
+            container,
+            reserved: 0,
+            landed: 0,
+            cap: b.cols * b.rows,
+            sealing: false,
+        };
+    }
+
+    /** 计算托盘内第 idx 个槽位的局部中心坐标（从下往上、从左往右整齐码放） */
+    private slotLocalPos(b: Bin, idx: number): [number, number] {
+        const rowFromBottom = Math.floor(idx / b.cols);
+        const row = b.rows - 1 - rowFromBottom;
+        const col = idx % b.cols;
+        return [col * (b.cell + b.gap) + b.cell / 2, row * (b.cell + b.gap) + b.cell / 2];
+    }
+
+    private sealTray(b: Bin, tray: Tray): void {
+        if (tray.sealing || !tray.container.scene) return;
+        tray.sealing = true;
+        b.exitingTrays++;
+        tray.container.setDepth(32);
+        sfx.crate();
+
+        // 如果当前托盘正是活跃托盘，立刻在下方垫上新空托盘，不阻塞后续分拣
+        if (b.tray === tray) {
+            b.tray = this.createTray(b, true);
+        }
+
+        // 满盘封膜高光 + 封口条：强迫症最爽的 0.25 秒展示停顿
+        const seal = this.add.graphics();
+        seal.fillStyle(0xffffff, 0.28);
+        seal.fillRoundedRect(-5, -5, b.trayW + 10, b.trayH + 10, 8);
+        seal.lineStyle(3, 0xffd23f, 1);
+        seal.strokeRoundedRect(-6, -6, b.trayW + 12, b.trayH + 12, 9);
+        // 封箱胶带
+        seal.fillStyle(0xffd23f, 0.85);
+        seal.fillRect(-5, b.trayH / 2 - 5, b.trayW + 10, 10);
+        tray.container.add(seal);
+
+        this.tweens.add({
+            targets: seal,
+            alpha: 0.75,
+            duration: 160,
+            ease: 'Quad.easeOut',
+        });
+
+        // 微微弹起定格 240ms，再整盘干脆利落地滑走
+        this.tweens.add({
+            targets: tray.container,
+            y: b.trayY - 12,
+            duration: 140,
+            ease: 'Back.easeOut',
+            onComplete: () => {
+                this.time.delayedCall(220, () => {
+                    if (!tray.container.scene) {
+                        b.exitingTrays = Math.max(0, b.exitingTrays - 1);
+                        return;
+                    }
+                    this.tweens.add({
+                        targets: tray.container,
+                        x: b.trayX + 130,
+                        y: b.trayY - 42,
+                        alpha: 0,
+                        scale: 0.86,
+                        duration: 360,
+                        ease: 'Cubic.easeIn',
+                        onComplete: () => {
+                            b.exitingTrays = Math.max(0, b.exitingTrays - 1);
+                            tray.container.destroy();
+                        },
+                    });
+                });
+            },
+        });
     }
 
     private drawBin(b: Bin): void {
         const g = b.g;
         const hex = COLORS[b.color].hex;
         g.clear();
-        g.fillStyle(0x000000, 0.12);
-        g.fillRoundedRect(b.x + 3, BIN_TOP + 6, b.w, BIN_H, 14);
-        g.fillStyle(0x33363e, 1);
+        // 投影
+        g.fillStyle(0x000000, 0.14);
+        g.fillRoundedRect(b.x + 3, BIN_TOP + 5, b.w, BIN_H, 14);
+        // 工业托盘底座
+        g.fillStyle(0x2d3038, 1);
         g.fillRoundedRect(b.x, BIN_TOP, b.w, BIN_H, 14);
-        // 投入口
-        g.fillStyle(0x1d1f24, 1);
-        g.fillRoundedRect(b.x + 10, BIN_TOP + 10, b.w - 20, 24, 8);
-        // 装填进度
-        const gx = b.x + 14;
-        const gy = BIN_TOP + 48;
-        const gw = b.w - 28;
-        const gh = 62;
-        g.fillStyle(0x272a30, 1);
-        g.fillRoundedRect(gx, gy, gw, gh, 8);
-        const frac = this.binFill[b.color] / BIN_FILL;
-        if (frac > 0) {
-            g.fillStyle(hex, 0.85);
-            const fh = Math.max(8, gh * frac);
-            g.fillRoundedRect(gx, gy + gh - fh, gw, fh, 8);
-        }
-        // 颜色铭牌
+        // 托盘凹槽舱
+        g.fillStyle(0x1b1d23, 1);
+        g.fillRoundedRect(b.x + 8, BIN_TOP + 8, b.w - 16, 140, 10);
+        // 底部颜色铭牌
         g.fillStyle(hex, 1);
-        g.fillRoundedRect(b.x, BIN_TOP + BIN_H - 46, b.w, 46, { tl: 0, tr: 0, bl: 14, br: 14 });
+        g.fillRoundedRect(b.x, BIN_TOP + BIN_H - 38, b.w, 38, { tl: 0, tr: 0, bl: 14, br: 14 });
         b.count.setText(this.binSorted[b.color] > 0 ? `${fmt(this.binSorted[b.color])} 件` : '');
         b.dirty = false;
     }
@@ -296,7 +470,7 @@ export class GameScene extends Phaser.Scene {
         const key = gold ? 'gold' : `it-${SHAPES[Math.floor(Math.random() * SHAPES.length)]}`;
         const img = this.add.image(tx + rand(-40, 40), -30, key).setDepth(10).setRotation(rand(0, Math.PI * 2));
         if (!gold) img.setTint(COLORS[color].hex);
-        const it: Item = { img, color, gold, units, state: 'falling', ox: tx, oy: ty, dx: 0, dy: 0 };
+        const it: Item = { img, color, gold, units, state: 'falling', dx: 0, dy: 0 };
         this.items.push(it);
         this.unitsInPlay += units;
         this.tweens.add({
@@ -313,114 +487,98 @@ export class GameScene extends Phaser.Scene {
         });
     }
 
-    // ---------------- 手动拖拽 ----------------
+    // ---------------- 按住划扫自动归类 ----------------
 
     private onDown(p: Phaser.Input.Pointer): void {
         unlockAudio();
-        if (this.held.length) return;
-        let hit: Item | null = null;
+        this.swiping = true;
+        this.swipeTrail.push({ x: p.x, y: p.y, life: 1 });
+        this.sweepAt(p.x, p.y);
+    }
+
+    private onUp(): void {
+        this.swiping = false;
+    }
+
+    private sweepAt(px: number, py: number): void {
+        // 仅在料堆附近生效
+        if (py > BIN_TOP - 10) return;
+        const r = session.stats.grabRadius + 10;
+        const r2 = r * r;
+        const caught: Item[] = [];
         for (let i = this.items.length - 1; i >= 0; i--) {
             const it = this.items[i];
             if (it.state !== 'pile') continue;
-            const dx = it.img.x - p.x;
-            const dy = it.img.y - p.y;
-            if (dx * dx + dy * dy < 18 * 18) {
-                hit = it;
-                break;
+            const dx = it.img.x - px;
+            const dy = it.img.y - py;
+            if (dx * dx + dy * dy <= r2) {
+                caught.push(it);
+                if (caught.length >= 24) break;
             }
         }
-        if (!hit) return;
+        if (!caught.length) return;
+
+        const now = this.time.now / 1000;
+        if (now - this.lastHand > COMBO_WINDOW) this.combo = 0;
+        this.combo++;
+        this.lastHand = now;
+        session.state.maxCombo = Math.max(session.state.maxCombo, this.combo);
+        const combo = this.combo;
+
+        caught.forEach((it, i) => {
+            const bin = this.binOf(it.color, it.img.x);
+            this.flyIntoBin(it, bin, 'hand', i * 14, combo, 'hand');
+        });
+
+        // 划扫音效节流，避免一帧连响显得刺耳，保持丝滑上行音阶
+        if (this.time.now - this.lastSwipeSfx > 55) {
+            this.lastSwipeSfx = this.time.now;
+            sfx.drop(combo);
+        }
+        if (combo >= 5 && this.time.now - this.lastComboPop > 500) {
+            this.lastComboPop = this.time.now;
+            this.floatText(px, py - 26, `连击 ×${comboMult(combo).toFixed(2)}`, '#33363e', 18);
+        }
+        if (this.hint && session.state.sortedItems >= 4) {
+            const h = this.hint;
+            this.hint = undefined;
+            this.tweens.add({ targets: h, alpha: 0, duration: 400, onComplete: () => h.destroy() });
+        }
+    }
+
+    private drawBrush(dt: number): void {
+        const g = this.brushG;
+        g.clear();
+
+        // 衰减划扫拖尾
+        for (let i = this.swipeTrail.length - 1; i >= 0; i--) {
+            this.swipeTrail[i].life -= dt * 5.5;
+            if (this.swipeTrail[i].life <= 0) this.swipeTrail.splice(i, 1);
+        }
+
+        if (this.swipeTrail.length > 1) {
+            for (let i = 1; i < this.swipeTrail.length; i++) {
+                const a = this.swipeTrail[i - 1];
+                const b = this.swipeTrail[i];
+                g.lineStyle(Math.max(2, b.life * 14), 0xffd23f, b.life * 0.32);
+                g.lineBetween(a.x, a.y, b.x, b.y);
+            }
+        }
+
+        const p = this.input.activePointer;
+        const inPile = p.x >= PILE.x - 20 && p.x <= PILE.x + PILE.w + 20 && p.y >= PILE.y - 20 && p.y <= BIN_TOP - 12;
+        if (!inPile && !this.swiping) return;
 
         const r = session.stats.grabRadius;
-        const group = [hit];
-        if (r > 0 && !hit.gold) {
-            for (const o of this.items) {
-                if (o === hit || o.state !== 'pile' || o.color !== hit.color) continue;
-                const dx = o.img.x - hit.img.x;
-                const dy = o.img.y - hit.img.y;
-                if (dx * dx + dy * dy < r * r) {
-                    group.push(o);
-                    if (group.length >= 60) break;
-                }
-            }
+        if (this.swiping) {
+            g.fillStyle(0xffd23f, 0.14);
+            g.fillCircle(p.x, p.y, r);
+            g.lineStyle(2.5, 0xffd23f, 0.9);
+            g.strokeCircle(p.x, p.y, r);
+        } else {
+            g.lineStyle(1.5, 0x33363e, 0.25);
+            g.strokeCircle(p.x, p.y, r);
         }
-        for (const g of group) {
-            this.tweens.killTweensOf(g.img);
-            g.state = 'held';
-            g.ox = g.img.x;
-            g.oy = g.img.y;
-            g.dx = (g.img.x - p.x) * 0.4;
-            g.dy = (g.img.y - p.y) * 0.4;
-            g.img.setDepth(60).setScale(1.15);
-        }
-        this.held = group;
-        this.holdColor = hit.color;
-        sfx.pick();
-    }
-
-    private onUp(p: Phaser.Input.Pointer): void {
-        if (!this.held.length) return;
-        const group = this.held;
-        this.held = [];
-        this.holdRing.clear();
-        this.hoverG.clear();
-        const bin = this.binAt(p.x, p.y);
-
-        if (bin) {
-            const ok = this.holdColor === -1 || bin.color === this.holdColor;
-            if (ok) {
-                const now = this.time.now / 1000;
-                if (now - this.lastHand > COMBO_WINDOW) this.combo = 0;
-                this.combo++;
-                this.lastHand = now;
-                session.state.maxCombo = Math.max(session.state.maxCombo, this.combo);
-                const combo = this.combo;
-                group.forEach((g, i) => this.flyIntoBin(g, bin, 'hand', i * 14, combo));
-                sfx.drop(combo);
-                if (combo >= 3) this.floatText(p.x, p.y - 30, `连击 ×${comboMult(combo).toFixed(2)}`, '#33363e', 20);
-                if (this.hint && session.state.sortedItems >= 2) {
-                    const h = this.hint;
-                    this.hint = undefined;
-                    this.tweens.add({ targets: h, alpha: 0, duration: 400, onComplete: () => h.destroy() });
-                }
-                return;
-            }
-            // 放错箱子：弹回原位
-            sfx.wrong();
-            this.flashBin(bin, 0xe8483b);
-            this.floatText(p.x, p.y - 30, '颜色不对', '#e8483b', 18);
-            for (const g of group) {
-                g.state = 'flying';
-                g.img.setScale(1);
-                this.tweens.add({
-                    targets: g.img,
-                    x: g.ox,
-                    y: g.oy,
-                    duration: 320,
-                    ease: 'Back.easeOut',
-                    onComplete: () => {
-                        g.state = 'pile';
-                        g.img.setDepth(10);
-                    },
-                });
-            }
-            return;
-        }
-
-        // 没放进箱子：就地放下（限制在料堆区里）
-        for (const g of group) {
-            g.state = 'pile';
-            g.img.setScale(1).setDepth(10);
-            const x = Phaser.Math.Clamp(g.img.x, PILE.x + 10, PILE.x + PILE.w - 10);
-            const y = Phaser.Math.Clamp(g.img.y, PILE.y + 10, PILE.y + PILE.h - 10);
-            if (x !== g.img.x || y !== g.img.y) this.tweens.add({ targets: g.img, x, y, duration: 220, ease: 'Quad.easeOut' });
-        }
-    }
-
-    private binAt(x: number, y: number): Bin | null {
-        if (y < BIN_TOP - 40) return null;
-        for (const b of this.bins) if (x >= b.x - BIN_GAP / 2 && x <= b.x + b.w + BIN_GAP / 2) return b;
-        return null;
     }
 
     private binOf(color: number, nearX?: number): Bin {
@@ -432,99 +590,142 @@ export class GameScene extends Phaser.Scene {
         return best;
     }
 
-    private flashBin(b: Bin, color: number): void {
-        const g = this.add.graphics().setDepth(46);
-        g.lineStyle(5, color, 1);
-        g.strokeRoundedRect(b.x - 3, BIN_TOP - 3, b.w + 6, BIN_H + 6, 16);
-        this.tweens.add({ targets: g, alpha: 0, duration: 450, onComplete: () => g.destroy() });
-    }
+    // ---------------- 进托盘 & 归正卡槽 & 结算 ----------------
 
-    // ---------------- 进箱 & 结算 ----------------
-
-    private flyIntoBin(it: Item, bin: Bin, source: SortSource, delay: number, combo = 0, arc = false): void {
+    private flyIntoBin(
+        it: Item,
+        bin: Bin,
+        source: SortSource,
+        delay: number,
+        combo = 0,
+        flight: 'direct' | 'hand' | 'storm' = 'direct',
+    ): void {
         it.state = 'flying';
         this.tweens.killTweensOf(it.img);
-        const tx = bin.x + bin.w / 2 + rand(-bin.w * 0.3, bin.w * 0.3);
-        const ty = BIN_TOP + 22;
-        const done = () => this.settle(it, bin, source, combo);
-        if (!arc) {
+
+        // 预先在托盘里认领一个精准卡槽
+        let tray: Tray | null = bin.tray;
+        let slotIdx = -1;
+        if (tray.reserved >= tray.cap) {
+            if (bin.exitingTrays < 2) {
+                tray = this.createTray(bin, true);
+                bin.tray = tray;
+                slotIdx = tray.reserved++;
+            } else {
+                // 超大风暴并发过多时，溢出物件直接飞入托盘中心结算，不堆叠过多容器
+                tray = null;
+            }
+        } else {
+            slotIdx = tray.reserved++;
+        }
+
+        let lx = bin.trayW / 2;
+        let ly = bin.trayH / 2;
+        if (tray && slotIdx >= 0) {
+            [lx, ly] = this.slotLocalPos(bin, slotIdx);
+        }
+        const tx = bin.trayX + lx;
+        const ty = bin.trayY + ly;
+        const targetScale = (bin.cell - 4) / 26;
+
+        // 规整旋转角度到 [-PI, PI]，这样归正到 0 时走最短路径，不会狂转
+        it.img.rotation = Phaser.Math.Angle.Wrap(it.img.rotation);
+        it.img.setDepth(flight === 'storm' ? 65 : 52);
+
+        const done = () => this.settle(it, bin, source, combo, tray, lx, ly, targetScale);
+
+        if (flight === 'direct') {
             this.tweens.add({
                 targets: it.img,
                 x: tx,
                 y: ty,
-                scale: 0.55,
-                duration: source === 'blower' ? rand(420, 620) : rand(200, 280),
+                rotation: 0,
+                scale: targetScale,
+                duration: source === 'blower' ? rand(380, 540) : rand(210, 290),
                 delay,
-                ease: source === 'blower' ? 'Quad.easeIn' : 'Cubic.easeIn',
+                ease: source === 'blower' ? 'Quad.easeInOut' : 'Cubic.easeOut',
                 onComplete: done,
             });
             return;
         }
-        // 风暴：沿二次贝塞尔曲线抛进箱子
+
+        // 划扫 / 风暴：划出弧线，同时在空中把角度平滑摆正到 0
         const x0 = it.img.x;
         const y0 = it.img.y;
-        const cx = (x0 + tx) / 2 + rand(-60, 60);
-        const cy = Math.min(y0, ty) - rand(120, 220);
+        const isStorm = flight === 'storm';
+        const cx = (x0 + tx) / 2 + (isStorm ? rand(-60, 60) : rand(-24, 24));
+        const cy = Math.min(y0, ty) - (isStorm ? rand(110, 200) : rand(45, 95));
         const r0 = it.img.rotation;
-        const spin = rand(-6, 6);
-        it.img.setDepth(65);
+        const dur = isStorm ? rand(560, 800) : rand(280, 380);
+
         this.tweens.addCounter({
             from: 0,
             to: 1,
-            duration: rand(650, 900),
+            duration: dur,
             delay,
-            ease: 'Sine.easeIn',
+            ease: isStorm ? 'Sine.easeInOut' : 'Cubic.easeOut',
             onUpdate: (tw) => {
                 const t = tw.getValue() ?? 0;
                 const a = 1 - t;
                 it.img.x = a * a * x0 + 2 * a * t * cx + t * t * tx;
                 it.img.y = a * a * y0 + 2 * a * t * cy + t * t * ty;
-                it.img.rotation = r0 + spin * t;
-                it.img.setScale(1 + 0.4 * Math.sin(t * Math.PI) - 0.45 * t);
+                it.img.rotation = r0 * (1 - t);
+                const lift = Math.sin(t * Math.PI) * (isStorm ? 0.32 : 0.22);
+                it.img.setScale(1 + lift + (targetScale - 1) * t);
             },
             onComplete: done,
         });
     }
 
-    private settle(it: Item, bin: Bin, source: SortSource, combo: number): void {
+    private settle(
+        it: Item,
+        bin: Bin,
+        source: SortSource,
+        combo: number,
+        tray: Tray | null,
+        lx: number,
+        ly: number,
+        targetScale: number,
+    ): void {
         const idx = this.items.indexOf(it);
         if (idx < 0) return;
         this.items[idx] = this.items[this.items.length - 1];
         this.items.pop();
         this.unitsInPlay -= it.units;
+
         const gain = settleItem(session.state, session.stats, it.units, it.gold, source, combo);
         const c = bin.color;
         this.binPending[c] += gain;
         this.binSorted[c] += it.units;
-        this.binFill[c]++;
-        if (this.binFill[c] >= BIN_FILL) {
-            this.binFill[c] = 0;
-            this.popCrate(bin);
-        }
         bin.dirty = true;
+
         if (it.gold) {
             sfx.gold();
-            this.sparkle(it.img.x, it.img.y, 0xffcf3a);
-            this.floatText(it.img.x, BIN_TOP - 34, `金星 +$${fmt(gain)}`, '#b07a00', 20);
+            this.sparkle(bin.trayX + lx, bin.trayY + ly, 0xffcf3a);
+            this.floatText(bin.x + bin.w / 2, BIN_TOP - 28, `金星 +$${fmt(gain)}`, '#b07a00', 20);
         } else if (source !== 'hand') {
             sfx.tick();
         }
-        it.img.destroy();
-    }
 
-    private popCrate(b: Bin): void {
-        sfx.crate();
-        const c = this.add.image(b.x + b.w / 2, BIN_TOP + 10, 'crate').setDepth(48).setScale(0.6);
-        this.tweens.add({
-            targets: c,
-            y: BIN_TOP - 70,
-            scale: 1,
-            duration: 380,
-            ease: 'Back.easeOut',
-            onComplete: () => {
-                this.tweens.add({ targets: c, x: W + 60, y: BIN_TOP - 120, rotation: 0.6, alpha: 0, duration: 600, ease: 'Quad.easeIn', onComplete: () => c.destroy() });
-            },
-        });
+        // 把物件严丝合缝卡进托盘格子，而不是销毁！
+        if (tray && tray.container.scene && !tray.sealing) {
+            it.img.setPosition(lx, ly);
+            it.img.setRotation(0);
+            it.img.setScale(targetScale * 1.18);
+            tray.container.add(it.img);
+            this.tweens.add({
+                targets: it.img,
+                scale: targetScale,
+                duration: 90,
+                ease: 'Back.easeOut',
+            });
+            tray.landed++;
+            if (tray.landed >= tray.cap) {
+                this.sealTray(bin, tray);
+            }
+        } else {
+            it.img.destroy();
+        }
     }
 
     private floatText(x: number, y: number, s: string, color: string, size = 16): void {
@@ -539,7 +740,7 @@ export class GameScene extends Phaser.Scene {
             })
             .setOrigin(0.5)
             .setDepth(80);
-        this.tweens.add({ targets: t, y: y - 36, alpha: 0, duration: 800, ease: 'Quad.easeOut', onComplete: () => t.destroy() });
+        this.tweens.add({ targets: t, y: y - 34, alpha: 0, duration: 750, ease: 'Quad.easeOut', onComplete: () => t.destroy() });
     }
 
     private sparkle(x: number, y: number, tint: number, n = 10): void {
@@ -547,7 +748,15 @@ export class GameScene extends Phaser.Scene {
             const d = this.add.image(x, y, 'dot').setTint(tint).setDepth(75).setScale(rand(0.4, 0.9));
             const a = rand(0, Math.PI * 2);
             const r = rand(20, 60);
-            this.tweens.add({ targets: d, x: x + Math.cos(a) * r, y: y + Math.sin(a) * r, alpha: 0, scale: 0.1, duration: rand(350, 600), onComplete: () => d.destroy() });
+            this.tweens.add({
+                targets: d,
+                x: x + Math.cos(a) * r,
+                y: y + Math.sin(a) * r,
+                alpha: 0,
+                scale: 0.1,
+                duration: rand(350, 600),
+                onComplete: () => d.destroy(),
+            });
         }
     }
 
@@ -600,7 +809,7 @@ export class GameScene extends Phaser.Scene {
                         onComplete: () => {
                             const drop = m.load;
                             m.load = [];
-                            drop.forEach((o, i) => this.flyIntoBin(o, this.binOf(o.color, m.img.x), 'magnet', i * 30));
+                            drop.forEach((o, i) => this.flyIntoBin(o, this.binOf(o.color, m.img.x), 'magnet', i * 30, 0, 'direct'));
                             this.time.delayedCall(cyc * 0.18, () => (m.busy = false));
                         },
                     });
@@ -640,7 +849,7 @@ export class GameScene extends Phaser.Scene {
         gust.fillRect(PILE.x - 10, 0, PILE.w + 20, 70);
         gust.y = PILE.y - 70;
         this.tweens.add({ targets: gust, y: BIN_TOP - 40, alpha: 0, duration: 650, ease: 'Quad.easeIn', onComplete: () => gust.destroy() });
-        picks.forEach((it, i) => this.flyIntoBin(it, bin, 'blower', i * 16));
+        picks.forEach((it, i) => this.flyIntoBin(it, bin, 'blower', i * 16, 0, 'direct'));
     }
 
     // ---------------- 整理风暴 ----------------
@@ -648,7 +857,7 @@ export class GameScene extends Phaser.Scene {
     storm(): void {
         const s = session.state;
         const st = session.stats;
-        if (s.finished || s.stormCharge < st.stormCost) return;
+        if (s.finished || s.stormCharge < currentStormCost(s, st)) return;
         unlockAudio();
         s.stormCharge = 0;
         s.stormsUsed++;
@@ -673,20 +882,17 @@ export class GameScene extends Phaser.Scene {
             scale: 1,
             duration: 300,
             ease: 'Back.easeOut',
-            onComplete: () => this.tweens.add({ targets: title, alpha: 0, y: title.y - 40, delay: 500, duration: 400, onComplete: () => title.destroy() }),
+            onComplete: () =>
+                this.tweens.add({ targets: title, alpha: 0, y: title.y - 40, delay: 500, duration: 400, onComplete: () => title.destroy() }),
         });
 
-        // 手里拿着的也算进去
-        this.held = [];
-        this.holdRing.clear();
-        this.hoverG.clear();
-        const list = this.items.filter((it) => it.state === 'pile' || it.state === 'falling' || it.state === 'held');
+        const list = this.items.filter((it) => it.state === 'pile' || it.state === 'falling');
         list.sort((a, b) => a.color - b.color || a.img.x - b.img.x);
-        const step = Math.min(14, 1300 / Math.max(1, list.length));
-        list.forEach((it, i) => this.flyIntoBin(it, this.binOf(it.color, it.img.x), 'storm', i * step, 0, true));
+        const step = Math.min(14, 1200 / Math.max(1, list.length));
+        list.forEach((it, i) => this.flyIntoBin(it, this.binOf(it.color, it.img.x), 'storm', i * step, 0, 'storm'));
 
         // 清完紧急补货：料堆瞬间补满
-        this.time.delayedCall(1300 + list.length * step * 0.3, () => {
+        this.time.delayedCall(1250 + list.length * step * 0.3, () => {
             const n = session.stats.pileCap - this.items.length;
             for (let i = 0; i < n; i++) this.spawnItem(true);
         });
@@ -711,27 +917,17 @@ export class GameScene extends Phaser.Scene {
             this.spawnItem();
         }
 
-        // 拖拽跟随 + 箱子高亮
-        if (this.held.length) {
+        // 按住划扫分拣 + 刷头光标与拖尾
+        if (this.swiping) {
             const p = this.input.activePointer;
-            const k = Math.min(1, dt * 18);
-            for (const g of this.held) {
-                g.img.x += (p.x + g.dx - g.img.x) * k;
-                g.img.y += (p.y + g.dy - g.img.y) * k;
+            const last = this.swipeTrail[this.swipeTrail.length - 1];
+            if (!last || Math.hypot(p.x - last.x, p.y - last.y) > 4) {
+                this.swipeTrail.push({ x: p.x, y: p.y, life: 1 });
+                if (this.swipeTrail.length > 18) this.swipeTrail.shift();
             }
-            this.holdRing.clear();
-            if (this.held.length > 1) {
-                this.holdRing.lineStyle(2, 0x33363e, 0.35);
-                this.holdRing.strokeCircle(p.x, p.y, st.grabRadius * 0.4 + 18);
-            }
-            this.hoverG.clear();
-            const b = this.binAt(p.x, p.y);
-            if (b) {
-                const ok = this.holdColor === -1 || b.color === this.holdColor;
-                this.hoverG.lineStyle(5, ok ? 0x33363e : 0xe8483b, 1);
-                this.hoverG.strokeRoundedRect(b.x - 4, BIN_TOP - 4, b.w + 8, BIN_H + 8, 17);
-            }
+            this.sweepAt(p.x, p.y);
         }
+        this.drawBrush(dt);
 
         // 吸盘
         if (this.magnets.length) this.updateMagnets();
@@ -787,7 +983,16 @@ export class GameScene extends Phaser.Scene {
                 .setTint(COLORS[i % COLORS.length].hex)
                 .setDepth(95)
                 .setRotation(rand(0, 6));
-            this.tweens.add({ targets: c, y: H + 40, x: c.x + rand(-80, 80), rotation: c.rotation + rand(-8, 8), duration: rand(1800, 3200), delay: rand(0, 900), ease: 'Sine.easeIn', onComplete: () => c.destroy() });
+            this.tweens.add({
+                targets: c,
+                y: H + 40,
+                x: c.x + rand(-80, 80),
+                rotation: c.rotation + rand(-8, 8),
+                duration: rand(1800, 3200),
+                delay: rand(0, 900),
+                ease: 'Sine.easeIn',
+                onComplete: () => c.destroy(),
+            });
         }
         this.time.delayedCall(1200, () => session.emit('finished', undefined));
     }

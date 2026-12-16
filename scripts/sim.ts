@@ -13,6 +13,7 @@ import {
     buy,
     comboMult,
     costOf,
+    currentStormCost,
     fmt,
     fmtTime,
     getStats,
@@ -100,7 +101,7 @@ while (t < LIMIT && s.sortedUnits < TOTAL_UNITS - 0.5) {
     }
 
     // 风暴：一满就放
-    if (s.stormCharge >= st.stormCost && pile > st.pileCap * 0.3) {
+    if (s.stormCharge >= currentStormCost(s, st) && pile > st.pileCap * 0.3) {
         s.stormCharge = 0;
         s.stormsUsed++;
         storms++;

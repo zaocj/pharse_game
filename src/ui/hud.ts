@@ -7,6 +7,7 @@ import {
     buy,
     canBuy,
     costOf,
+    currentStormCost,
     fmt,
     fmtTime,
     isMaxed,
@@ -138,14 +139,15 @@ export function mountHud(): void {
         rateEl.textContent = `+$${fmt(Math.max(0, rate))}/秒`;
         clockEl.textContent = fmtTime(s.playTime);
 
-        const frac = Math.min(1, s.stormCharge / st.stormCost);
+        const stormNeed = currentStormCost(s, st);
+        const frac = Math.min(1, s.stormCharge / stormNeed);
         stormFill.style.width = `${frac * 100}%`;
         const ready = frac >= 1 && !s.finished;
         stormBtn.classList.toggle('ready', ready);
         stormBtn.disabled = !ready;
         stormInfo.textContent = ready
             ? `准备就绪 · 按空格 · 收入 ×${st.stormBonus.toFixed(2).replace(/\.?0+$/, '')}`
-            : `亲手分拣充能 ${Math.floor(s.stormCharge)}/${st.stormCost}`;
+            : `划扫充能 ${Math.floor(s.stormCharge)}/${stormNeed}`;
 
         for (const id of UPGRADE_IDS) {
             const c = cards.get(id)!;
